@@ -4,6 +4,7 @@
 用法：python experiments/payload_compensation/train_pleso.py --scenario B --out payload_release/weights/pleso_B.pt   （单卡约 10 分钟）
 消融：--no-preview（收不到释放指令） --no-prior（不加物理先验） --no-eso（去掉 ESO 兜底） --imu-label（标签只用带噪 IMU）
 起飞自适应：--scenario U --led --nowarn 0.5 --pair 0.3（没见过的飞机挂着没见过的重物起飞；一半飞机收不到释放指令，三成两个同时掉）
+软链：--scenario C，其余同上（载荷换成用软链挂着的子无人机）
       --hist 1（没有历史） --fixed-gains（沿用 ADRC 的增益，只换掉观测器） --no-id（不用在线辨识修正模型）
 精调：--refine 权重.pt 只做大样本增益精调（小样本看不到千分之几的失稳）；再加 --gp 则同时接入在线 GP（边飞航线边投放用）。
 续训：--init 权重.pt 从已有网络和增益出发再跑几轮（接入 GP 或改了增益项以后，让网络见到新的闭环数据）。
@@ -80,7 +81,7 @@ def refine(a, plant, dist, t0, pop=32, nsc=256):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--scenario", default="B", choices=["A", "B", "T", "U"])
+    ap.add_argument("--scenario", default="B", choices=["A", "B", "T", "U", "C"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--refine", help="从已有权重出发，只精调增益")
     ap.add_argument("--init", help="从已有权重出发继续训练")

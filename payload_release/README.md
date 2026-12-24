@@ -3,7 +3,7 @@
 四旋翼挂四个载荷，收到指令后逐个放下。每放下一个，重力矩突然少一块，机体会歪、会漂。
 这个目录包含：精确的释放动力学仿真、同一口径调好的经典控制器（PD / PID / L1 / ADRC / INDI 及其加强版、MPC 对照组）、学习型扩张状态观测器（PL-ESO）、边飞边学的在线高斯过程（GP），以及同场评估。
 
-不依赖 Isaac Gym 就能跑（用 NVIDIA Warp 在显卡上并行仿真），另有 PhysX 后端做交叉验证。
+不依赖 Isaac Gym 就能跑（用 NVIDIA Warp 在显卡上并行仿真），另有 Isaac Gym（PhysX）后端做交叉验证。
 
 **结论**
 
@@ -321,7 +321,68 @@ GP 里还带一个常值偏置，用来装质量没估准那部分，不能省�
 
 没有检索到的是把这几步连成一条：起飞时把重量分到每个挂点 → 不靠指令认出是哪几个掉了 → 按账本当拍换总质量、重心和惯量。写论文时新意应落在这条链上，并把上面几篇列为对照。
 
-## 6 误差为什么有上界
+## 6 载荷是子无人机，用一小段软链挂着
+
+前面的场景都把载荷当成牢牢固定在挂点上。实际要投的是子无人机，用一小段像狗链子那样的软链挂着：会松、会绷、会晃。场景 C 就是在第 5 节的基础上换成软链，其余不变：没见过的飞机，没见过的重量，投放指令可能收不到，从地面起飞。
+
+![软链子无人机](figures/fig12_软链子无人机.png)
+
+**物理怎么写的**（`sim.py` 的 `plant_rope`）：每个子机是一个独立的质点，有自己的位置和速度。链子只有一条规则：挂点到子机的距离不能超过链长。它只会拉、不会推，也不传力矩。每 1.25 ms 逐条算出“要拉多大一下才不超长”，松弛、绷紧瞬间的猛拽、摆动、四条链互相牵连，都从这一条规则里出来。起飞前子机躺在地上，链子是松的。
+
+**对得上吗。** 两种办法核对过：
+
+1. 和独立写的微分方程高精度积分比（`tests/test_payload_release.py`）。步长每减半，误差也减半，说明方程没写错；平时用的步长下，1.5 s 内母机和子机的位置最多差约 0.4 mm，角速度差 0.003 rad/s（峰值 1.3）。这里踩过一个坑：拉力方向如果图省事取每步开始时的链子方向，每步都会给摆动加一点能量，3 cm 的短链会凭空晃到坠毁 23%；改成取这一步中点的方向后，结果不再随步长变。
+2. 和 Isaac Gym 比（`isaac.py` 的 `IsaacChain`）。那边的链子是真的一节一节铰接起来的：每条 6 节，每米 60 g。同一批飞机两边各飞一遍：
+
+| 方法（从悬停开始，64 架 × 4 次投放） | 倾角峰值 ° 自带 / Isaac Gym | 位移峰值 cm 自带 / Isaac Gym | 逐次释放相关系数 | 坠毁架数 |
+|---|---|---|---|---|
+| ADRC（线性 ESO） | 2.81 / 2.84 | 2.86 / 2.93 | 1.000 | 0 / 0 |
+| 原来的最强经典组合 | 0.94 / 0.93 | 0.98 / 1.00 | 0.985 | 0 / 0 |
+| 载荷账本（经典） | 0.94 / 0.94 | 0.98 / 1.00 | 0.999 | 0 / 0 |
+| 预告网络 + 载荷账本 | 0.86 / 0.86 | 0.97 / 0.99 | 0.998 | 0 / 0 |
+| 预告网络，不带账本 | 0.90 / 0.89 | 1.01 / 1.03 | 0.997 | 0 / 0 |
+
+几种方法都要各核对一遍，不能拿一种对上了就替别的作证。Isaac Gym 里投掉的链子拆不下来，只能把重量清掉继续挂着；这种几乎没有质量的链节在 PhysX 里会数值发散、反过来拽母机，所以给空链子（以及随机抽到的不到 10 g 的子机）的关节加了一点阻尼。
+
+### 软链带来的变化
+
+1. **按刚性挂载调好的 ADRC 会把子机越带越晃。** 还没投放，倾角就自己涨起来（上图橙线）；投放后倾角 8.9–11.0°，44% 的飞机把还挂着的子机甩过了 90°。表里的坠毁率 2.6% 不能单独看：甩过 90° 以后链子会松、会缠，仿真里又没有碰撞，飞得下去不等于真的没事。同样的参数放进 Isaac Gym（6 节链子，悬停 6 s 不投放，64 架），前 2 s 平均摆角两边几乎一样（15.5° 和 16.6°），甩过 90° 之后就分开了：那边坠毁 33 架，自带仿真坠毁 1 架。所以两套仿真都只在 90° 以内可信，过了就当失败。所以软链不能当成小扰动忽略，参数要重调。
+2. **按软链重调、重训后都稳得住。** 预告网络 + 载荷账本在四种情况下都没有坠毁（每种 2048 架），倾角 1.03–1.66°；还挂着的子机摆角中位数约 10°，甩过 90° 的有 0.05%，这极少数同样不能当成安全。
+3. **不靠指令认出哪个掉了，在软链上仍然成立。** 收不到指令、一次掉一个时，原来的最强经典组合 2.58°，加上账本 1.25°；0.15 kg 以上的载荷有 97%（网络版）在 0.2 s 内被认出来。两个同时掉、又没有指令，对经典控制器仍然太难：3.40°，坠毁 2.49%。
+4. **软链上，账本对网络没有额外帮助。** 带不带账本，倾角相差不到 0.04°；刚性挂载时本来也只好 0.04–0.09°（都只训练了一次，没有换随机种子重复）。账本的价值剩下两条：说得出哪几个掉了、各有多重；让不用网络的控制器也能不靠指令。
+5. **比刚性挂载难一些。** 同样是网络 + 账本，倾角从 0.80–1.14° 变成 1.03–1.66°。这不全是晃动造成的：软链脱钩是一瞬间，刚性场景里有 0–0.1 s 的卸载过程，缓一些。
+
+每格是 倾角峰值 ° / 坠毁 %，同一批 2048 架：
+
+| 方法 | 参数 | 有指令，单个掉 | 有指令，两个同时掉 | 没有指令，单个掉 | 没有指令，两个同时掉 |
+|---|---|---|---|---|---|
+| ADRC（线性 ESO） | 按刚性挂载调 | 8.94 / 2.59 | 11.04 / 2.64 | 8.94 / 2.59 | 11.04 / 2.64 |
+| ADRC（线性 ESO） | 按软链重调 | 2.99 / 0.24 | 4.35 / 2.15 | 2.99 / 0.24 | 4.35 / 2.15 |
+| 原来的最强经典组合 | 按刚性挂载调 | 1.26 / 0.24 | 1.68 / 0.88 | 2.68 / 0.20 | 4.68 / 3.96 |
+| 原来的最强经典组合 | 按软链重调 | 1.10 / 0.00 | 1.36 / 0.20 | 2.58 / 0.00 | 4.11 / 2.59 |
+| 载荷账本（经典） | 按刚性挂载调 | 1.61 / 0.73 | 2.24 / 1.37 | 1.80 / 0.73 | 4.23 / 4.44 |
+| 载荷账本（经典） | 按软链重调 | 1.05 / 0.00 | 1.41 / 0.15 | 1.25 / 0.00 | 3.40 / 2.49 |
+| 预告网络，不带账本 | 按刚性挂载调 | 1.33 / 0.00 | 1.87 / 0.20 | 1.51 / 0.00 | 2.24 / 0.00 |
+| 预告网络，不带账本 | 按软链重调 | 1.01 / 0.00 | 1.23 / 0.05 | 1.27 / 0.00 | 1.69 / 0.00 |
+| 预告网络 + 载荷账本 | 按刚性挂载调 | 1.26 / 0.00 | 1.68 / 0.10 | 1.47 / 0.00 | 2.21 / 0.24 |
+| **预告网络 + 载荷账本** | 按软链重调 | **1.03** / 0.00 | **1.22** / 0.00 | **1.25** / 0.00 | **1.66** / 0.00 |
+
+![软链重调前后](figures/fig13_软链重调前后.png)
+
+**链子多长好。** 同一批飞机只换链长，没有投放指令、一次掉一个（1024 架，不重调；训练范围是 4–30 cm）。5 cm 到 80 cm，倾角几乎一样。但链子太短时账本容易认错哪个掉了：10 cm 以上只有 2% 左右的挂点被提前记成掉了，5 cm 是 16%，3 cm 是 51%。链子越短晃得越快，越像“掉了东西”。能选的话，挂点到子机重心留 10 cm 以上。
+
+| 链长 cm | 3 | 5 | 10 | 20 | 30 | 50 | 80 |
+|---|---|---|---|---|---|---|---|
+| ADRC（线性 ESO）：倾角 ° / 坠毁 % | 2.90 / 0.20 | 2.95 / 0.20 | 2.99 / 0.20 | 3.00 / 0.20 | 3.03 / 0.20 | 3.04 / 0.20 | 3.06 / 0.20 |
+| 载荷账本（经典）：倾角 ° / 坠毁 % | 1.46 / 0.00 | 1.28 / 0.00 | 1.23 / 0.00 | 1.24 / 0.00 | 1.24 / 0.00 | 1.25 / 0.00 | 1.26 / 0.00 |
+| 预告网络，不带账本：倾角 ° / 坠毁 % | 1.50 / 0.00 | 1.27 / 0.00 | 1.26 / 0.00 | 1.27 / 0.00 | 1.28 / 0.00 | 1.29 / 0.00 | 1.30 / 0.00 |
+| 预告网络 + 载荷账本：倾角 ° / 坠毁 % | 1.66 / 0.10 | 1.29 / 0.00 | 1.24 / 0.00 | 1.25 / 0.00 | 1.26 / 0.00 | 1.26 / 0.00 | 1.27 / 0.00 |
+| 载荷账本（经典）：还没掉就记成掉了 % | 10 | 5 | 3 | 2 | 2 | 3 | 3 |
+| 预告网络 + 载荷账本：还没掉就记成掉了 % | 51 | 16 | 2 | 2 | 2 | 2 | 2 |
+
+**这些是假设的，没有实测**：链长 5–20 cm（挂点到子机重心，四条同一种，互差 ±10%）；子机 0–0.6 kg；脱钩是一瞬间，没有弹开的冲量；子机当成一个点，不算它自己的翻滚和旋翼；桨下气流简化成每 0.1 s 换一次的水平随机推力（均方根最大为子机重量的 3%）；子机之间、子机和母机之间不会相撞。有实测值以后改 `scenarios.py` 的 `ROPE` 重跑即可。
+
+## 7 误差为什么有上界
 
 以水平一个方向为例，竖直和滚转、俯仰同理。总扰动记为 d，学习部分（网络 + GP）给出 d̂，剩下的 ξ = d − d̂ 交给 ESO 估计，估计值记为 ξ̂。加速度指令是 a = −k_p·p − k_v·v − d̂ − ξ̂，所以位置误差满足
 
@@ -338,7 +399,7 @@ ESO 的两个极点都放在 −ω。从 ξ 的变化率到估计误差 ξ − �
 
 前三条的上界和第四条的比例在数值仿真里核对过，斜坡扰动时第一条正好取到等号。还没有证明的有两处：推导把姿态环当成理想的（它的滞后要并进 ξ）；ω 会随 GP 的把握程度变化，严格证明要用缓变系统或切换系统的方法。
 
-## 7 怎么用
+## 8 怎么用
 
 ```bash
 source ~/workspaces/aerial_gym_ws/activate_wsl.sh
@@ -350,9 +411,13 @@ python experiments/payload_compensation/release_benchmark.py --scenario B --resp
 python experiments/payload_compensation/release_robustness.py --scenario B --out runs/release_benchmark/robust_B      # 加 --no-guard 可对比不开安全监督
 python experiments/payload_compensation/track_and_release.py --out runs/release_benchmark/T   # 边飞航线边投放
 python experiments/payload_compensation/takeoff_adapt_release.py --out runs/release_benchmark/U   # 起飞自适应：没见过的飞机挂没见过的重物，有 / 没有投放指令
-python experiments/payload_compensation/takeoff_adapt_release.py --out runs/release_benchmark/U --timeline pleso_U_led.pt ADRC   # 录一架飞机的全过程，给 fig10 用
+python experiments/payload_compensation/takeoff_adapt_release.py --out runs/release_benchmark/U --timeline pleso_led.pt ADRC   # 录一架飞机的全过程，给 fig10 用
+python experiments/payload_compensation/takeoff_adapt_release.py --scenario C --out runs/release_benchmark/C   # 同上，载荷换成软链挂着的子无人机；--lengths 扫链长
+python experiments/payload_compensation/takeoff_adapt_release.py --scenario C --tuned U --out runs/release_benchmark/C   # 拿刚性场景调好的参数直接飞软链，写 from_U.csv；两条命令各加 --swing 再跑一遍，数摆过 90° 的架次
+python experiments/payload_compensation/takeoff_adapt_release.py --scenario C --out runs/release_benchmark/C --timeline pleso_led.pt U:ADRC   # 给 fig12 用；U:ADRC = 按刚性场景调的 ADRC
 python experiments/payload_compensation/observer_extrapolation.py --out runs/release_benchmark/T   # 对照：只靠观测器外推，够不够代替投放指令
 python experiments/payload_compensation/release_isaac_check.py --scenario B --n 64            # PhysX 交叉验证（悬停；航线用 --scenario T --jit 0.06）
+python experiments/payload_compensation/release_isaac_check.py --chain 6 --n 64 --jit 0.06    # 同上，软链：每条链 6 节
 
 python experiments/payload_compensation/tune_release_baselines.py --scenario B                 # 重调全部经典控制器
 python experiments/payload_compensation/train_pleso.py --scenario B --out runs/pleso_B.pt       # 训练
@@ -368,6 +433,11 @@ python experiments/payload_compensation/train_pleso.py --scenario T --refine run
 python experiments/payload_compensation/train_pleso.py --scenario U --led --nowarn 0.5 --pair 0.3 --out runs/pleso_U_led.pt
 python experiments/payload_compensation/train_pleso.py --scenario U --refine runs/pleso_U_led.pt --out payload_release/weights/pleso_U_led.pt
 
+# 软链版：先调经典增益，再训练、精调
+python experiments/payload_compensation/takeoff_adapt_release.py --scenario C --tuned U --tune
+python experiments/payload_compensation/train_pleso.py --scenario C --led --nowarn 0.5 --pair 0.3 --out runs/pleso_C_led.pt
+python experiments/payload_compensation/train_pleso.py --scenario C --refine runs/pleso_C_led.pt --out payload_release/weights/pleso_C_led.pt
+
 python experiments/payload_compensation/plot_release_benchmark.py                              # 出图
 ```
 
@@ -375,33 +445,33 @@ python experiments/payload_compensation/plot_release_benchmark.py               
 
 以上都是无窗口（headless）运行。换自己的飞机：改 `core.py` 的 `Plant`（质量、惯量、挂点、电机推力和滞后）和 `Dist`（不确定性范围），然后按“调基线 → 训练 → 精调 → 评估 → 鲁棒性”的顺序重跑。
 
-## 8 文件
+## 9 文件
 
 | 文件 | 内容 |
 |---|---|
 | `sim.py` | 动力学、传感器、估计器、全部控制器、在线辨识、释放检测、载荷账本、指标。全部方法共用这一份代码 |
 | `core.py` | 平台参数 `Plant`、不确定性 `Dist`、批量仿真类 `ReleaseSim`、按释放事件统计 |
-| `scenarios.py` | 场景 A / B / T / U 的定义，调参、训练、评估都从这里取 |
+| `scenarios.py` | 场景 A / B / T / U / C 的定义，调参、训练、评估都从这里取 |
 | `tune.py` | 基线统一调参（交叉熵法）与代价函数 |
 | `nneso.py` | 学习型 ESO：输入、网络、闭环训练、安全监督 |
 | `ogp.py` | 在线 GP：每架飞机 30 个数据点，每 0.3 s 更新一次 |
 | `mpc.py` | 带扰动预告的 MPC，对照组 |
-| `isaac.py` | PhysX 后端；把控制器接进旧 Aerial Gym 任务的适配器 |
+| `isaac.py` | Isaac Gym（PhysX）后端，含分节链子；把控制器接进旧 Aerial Gym 任务的适配器 |
 | `gains/`、`weights/`、`figures/` | 调好的增益、训练好的权重、图 |
 | `../experiments/payload_compensation/` 下的 `release_*.py`、`track_and_release.py`、`takeoff_adapt_release.py`、`observer_extrapolation.py`、`train_pleso.py`、`tune_release_baselines.py`、`legacy_policy_vs_baselines.py`、`plot_release_benchmark.py` | 命令行入口（见上） |
 
-## 9 比较口径
+## 10 比较口径
 
 - **同一批场景。** 同一个场景号对应同一架飞机、同样的释放时刻和噪声，所有方法逐架配对。
 - **同一个代价。** J = 倾角峰值 / 1.5° + 位移峰值 / 2 cm + 位置误差 RMS / 2 cm + 回稳时间 / 0.5 s，电机指令抖动超过 0.2 N/拍或坠毁重罚。
-- **峰值从释放指令发出算起**，到真正释放后 2 s 为止。提前动作造成的歪斜也计入。只有第 5 节例外：为了公平比较有没有指令，统一从真正掉落那一刻算起。
+- **峰值从释放指令发出算起**，到真正释放后 2 s 为止。提前动作造成的歪斜也计入。只有第 5、6 节例外：为了公平比较有没有指令，统一从真正掉落那一刻算起。
 - **坠毁按最坏值计入**，不剔除；置信区间按飞机重采样。
 - **不确定性**：电机滞后 0.02–0.08 s（本项目论文表 1）、0 或 5 ms 未知延迟、推力系数 ±8 %、惯量 ±10 %、质心偏差、风、传感器噪声和零偏；分离过程含卸载时间、分离冲量、下洗遮挡、载荷质心偏差。
 - **调参、训练、验证、评估用不同的随机种子。**
 
-## 10 适用边界
+## 11 适用边界
 
-- 验证过悬停投放、2.5 m/s 以内的 8 字航线投放，以及起飞自适应后的悬停投放。更快的机动、编队尾流没有做；载荷账本没有在飞航线时测过，也没有做 PhysX 交叉验证。
+- 验证过悬停投放、2.5 m/s 以内的 8 字航线投放，以及起飞自适应后的悬停投放（刚性挂载和软链都测过）。更快的机动、编队尾流没有做；载荷账本和软链都没有在飞航线时测过。软链的 PhysX 核对只做了从悬停开始的部分，起飞前链子堆在地上那段没有核对。
 - 在线 GP 学的是“速度、加速度 → 扰动力”的关系，所以航线不重复也有用，前提是飞过相近的速度和加速度。换一种没飞过的机动，它会先退回到靠 ESO 兜底。
 - 传感器噪声按动捕定位的水平设定（位置 2 mm、速度 1 cm/s）；换成 GPS 要重调。
 - 全部是仿真结果，没有实飞。真机上先做三件事：测释放机构的平均延迟和抖动，测电机滞后，录一段悬停日志核对标签的噪声水平。

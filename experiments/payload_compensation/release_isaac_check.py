@@ -3,6 +3,8 @@
 两套物理的结论应一致。用法：
   python experiments/payload_compensation/release_isaac_check.py --scenario B --n 64 --out runs/release_benchmark/physx_B.csv
   python experiments/payload_compensation/release_isaac_check.py --scenario T --n 128 --jit 0.06 --out runs/release_benchmark/physx_T.csv   （边飞航线边投放）
+  python experiments/payload_compensation/release_isaac_check.py --chain 6 --n 64 --jit 0.06 --out runs/release_benchmark/physx_chain.csv   （软链挂子无人机）
+软链在 PhysX 里是每条 6 节、节间万向节、每米 60 g 的真链子；自带动力学里是一根没有重量、只拉不推的绳。
 """
 import isaacgym  # noqa: F401  必须最先导入
 import argparse
@@ -59,6 +61,27 @@ def route(a):
     report(a, names, res, isim.props_calls)
 
 
+def chain(a):
+    """软链挂子无人机：从悬停开始（带初始摆角），重量、链长每架都不同。经典用场景 C 的增益，网络用场景 C 的权重。"""
+    from payload_release.isaac import IsaacChain
+    from payload_release.tune import fly
+    plant, dist = scenario("B", (a.jit, a.jit), rope=True, buf_hi=0.0, sw0=0.2, **(dict(lc_lo=a.chain_len, lc_hi=a.chain_len) if a.chain_len else {}))
+    W, sid, res = os.path.join(os.path.dirname(nneso.__file__), "weights"), np.arange(a.n), {}
+    isim = IsaacChain(a.n, plant, dist, seed=a.seed, seg=a.chain, chain_m=0.06 if a.chain > 1 else 0.0, sub=8 if a.chain > 1 else 4)
+    names = a.methods
+    for m in names:
+        for eng, s in (("自带动力学", ReleaseSim(a.n, plant)), ("PhysX", isim)):
+            t = time.time()
+            if m.endswith(".pt"):
+                net, ex = nneso.load(os.path.join(W, m))
+                res[eng, m] = nneso.rollout(net, nneso.rig_for(net, ex, a.n, plant, dist, sim=s), dist, sid=torch.as_tensor(sid, dtype=torch.int32, device="cuda:0"), seed=a.seed)
+            else:
+                res[eng, m] = fly(m.split("@")[0], load_gains("C")[m], a.n, dist, plant, a.seed, sid=sid, sim=s).events()
+            print(m, eng, f"{time.time()-t:.0f}s", flush=True)
+    a.scenario = "B（软链）"
+    report(a, names, res, 0)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--scenario", default="B")
@@ -66,10 +89,16 @@ def main():
     ap.add_argument("--jit", type=float, default=0.1)
     ap.add_argument("--seed", type=int, default=424242)
     ap.add_argument("--net", default=None)
-    ap.add_argument("--methods", nargs="*", default=["ADRC+ID", "MPC+ID+GP", "ADRC+FUSE+ID+GP", "PL-ESO", "PL-ESO+GP"], help="航线场景比哪些方法")
+    ap.add_argument("--methods", nargs="*", default=None, help="航线 / 软链场景比哪些方法")
+    ap.add_argument("--chain-len", type=float, default=0.0, help="链长 m，不给就按场景范围随机")
+    ap.add_argument("--chain", type=int, default=0, help="载荷用软链挂；数字 = 每条链几节")
     ap.add_argument("--weights", default=None, help="航线场景的权重目录")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
+    if a.chain:
+        a.methods = a.methods or ["ADRC", "ADRC+FUSE+ID@60", "ADRC+FUSE+LED@60", "pleso_C_led.pt"]
+        return chain(a)
+    a.methods = a.methods or ["ADRC+ID", "MPC+ID+GP", "ADRC+FUSE+ID+GP", "PL-ESO", "PL-ESO+GP"]
     if a.scenario == "T":
         return route(a)
     plant, dist = scenario(a.scenario, (a.jit, a.jit))

@@ -12,13 +12,14 @@
 """
 import warp as wp
 
+from . import sim
 from .sim import GI, Cfg, EnvParam, EnvState, Est, nominal_model, reference
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options(sim.options(__file__))
 M = 30                                  # 数据点数
-CM = wp.constant(M)
-G_LEADGP = wp.constant(GI["gp_lead"])
-YF, YA = wp.constant(0.8), wp.constant(0.3)          # 输出归一化：N（学力）、m/s²（学加速度，仅消融用）
+CM = M
+G_LEADGP = GI["gp_lead"]
+YF, YA = 0.8, 0.3          # 输出归一化：N（学力）、m/s²（学加速度，仅消融用）
 
 
 @wp.func

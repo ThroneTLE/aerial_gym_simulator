@@ -11,11 +11,12 @@ import numpy as np
 import torch
 import warp as wp
 
+from . import sim
 from .sim import FF_FUSE, GI, Cfg, EnvParam, EnvState, Est, heading, nominal_model, timed_ff, turn, wrench_of
 
-wp.set_module_options({"enable_backward": False})
-C_FUSE = wp.constant(FF_FUSE)
-G_AD_TAU, G_FF_GAIN, G_PRIOR = wp.constant(GI["ad_tau"]), wp.constant(GI["ff_gain"]), wp.constant(GI["ff_prior"])
+wp.set_module_options(sim.options(__file__))
+C_FUSE = FF_FUSE
+G_AD_TAU, G_FF_GAIN, G_PRIOR = GI["ad_tau"], GI["ff_gain"], GI["ff_prior"]
 WEIGHTS = ["q_p", "q_v", "q_t", "q_w", "q_a", "q_z", "q_vz", "q_az", "t_scale"]
 NP = 100                                 # 预告步数 0.5 s（= 释放指令的提前量）
 LT = np.linspace(-1.3, 1.3, 9)           # ln(τ/标称 τ) 网格

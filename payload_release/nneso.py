@@ -19,13 +19,14 @@ import torch
 import torch.nn as nn
 import warp as wp
 
+from . import sim
 from .core import ADRC, FF_FUSE, Cfg, Dist, EnvParam, EnvState, Est, Plant, ReleaseSim, episode_seconds
 
 from .ogp import OnlineGP
 from .sim import GI, id_prior, nominal_model, reference, release_cdf, set4, timed_ff
 
-wp.set_module_options({"enable_backward": False})
-C_FUSE = wp.constant(FF_FUSE)
+wp.set_module_options(sim.options(__file__))
+C_FUSE = FF_FUSE
 
 FAST, SLOW = 10, 58             # 每帧快变信号维数（堆叠短历史）、其余观测维数
 HIST = 16                       # 80 ms
@@ -235,6 +236,7 @@ class Rig:
         self.hold = torch.zeros(n, device=device)              # 姿态环还要由普通 ADRC 管多少拍
         self._mv = wp.zeros((n, 3), dtype=float, device=device)
         self.n_guard = 0
+        wp.to_torch(self.sim.G).zero_()                       # 传进来的仿真可能刚飞过别的方法，参数不清零会串过来
         self.set_gains(gains, gain_rand)
         self.sim.set_controller(ADRC, FF_FUSE)                # 内核照常做质量辨识 / 释放检测，作为网络输入
         self.horizon = int(episode_seconds(dist, tail=1.5) / plant.dt)

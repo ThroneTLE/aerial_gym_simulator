@@ -1,6 +1,7 @@
 """payload_release 自测。运行：python -m pytest -q tests/test_payload_release.py（约 1 分钟，不需要 Isaac Gym）。"""
 import os
 import sys
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -458,3 +459,168 @@ def test_network_with_ledger_still_identifies_drops():
     assert ((X["trg"] > 0) & (d < -0.03)).mean() < 0.05
     assert ((X["trg"] > 0) & (d > -0.03) & (d < 0.2))[P["mp"] > 0.15].mean() > 0.9
     assert ev["crashed"].mean() < 0.01 and ev["peak_tilt"].mean() < 1.3
+
+
+# ---------------------------------------------------------------- 软链：独立推导（绷紧时的约束方程组）+ 高精度积分复算
+def _chain_replay(P, S0, U, i, K, dt):
+    """母机质心 6 个加速度、四个子机 12 个加速度、四条链的拉力一起解线性方程组；和 sim.py 的“逐条求冲量”相互独立。"""
+    from scipy.integrate import solve_ivp
+    from scipy.spatial.transform import Rotation as Rot
+    g, arm, cy = np.array([0, 0, -9.81]), 0.159, 0.01
+    mnt = np.array([[0.2, 0, -0.1], [0, -0.2, -0.1], [-0.2, 0, -0.1], [0, 0.2, -0.1]]) + np.stack([P[f"dr{j}"][i] for j in range(4)])
+    mx, my, yw = np.array([1, -1, -1, 1.]) * arm, np.array([-1, -1, 1, 1.]) * arm, np.array([-1, 1, -1, 1.]) * cy
+    mb, cb, J, mp = P["mb"][i], P["cb"][i], np.diag(P["Ib"][i]), P["mp"][i]
+    q, R = S0["q"][i].astype(float), Rot.from_quat(S0["q"][i]).as_matrix()
+    w = R @ S0["w"][i]
+    y = np.concatenate([S0["p"][i] + R @ cb, S0["v"][i] + np.cross(w, R @ cb), q, w, S0["lp"][i].ravel(), S0["lv"][i].ravel()]).astype(float)
+    x, out, sk = S0["x"][i].astype(float), [], lambda a: np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+    for k in range(K):
+        on = [j for j in range(4) if k < P["rel"][i][j]]
+        fr = np.array([float(j in on) for j in range(4)])
+        kT = P["kT"][i] * (1 - P["blk"][i] * np.array([fr[0] + fr[1], fr[1] + fr[2], fr[2] + fr[3], fr[3] + fr[0]]))
+        xc, x0 = np.sqrt(np.maximum(U[k], 0)), x.copy()
+
+        def f(t, y):
+            V, q_, w_ = y[3:6], y[6:10] / np.linalg.norm(y[6:10]), y[10:13]
+            lp, lv = y[13:25].reshape(4, 3), y[25:37].reshape(4, 3)
+            R_ = Rot.from_quat(q_).as_matrix()
+            Jw = R_ @ J @ R_.T
+            T = kT * (xc + (x0 - xc) * np.exp(-t / P["tau"][i])) ** 2
+            F = R_ @ np.array([0, 0, T.sum()]) + P["wind"][i] - P["cd"][i] * (V - np.cross(w_, R_ @ cb))
+            tau = R_ @ np.array([(my * T).sum(), -(mx * T).sum(), (yw * T).sum()]) - np.cross(R_ @ cb, F)
+            n = 6 + 4 * len(on)                                      # 未知数：a(3) α(3)，每个子机 a(3) + 拉力(1)
+            A, b = np.zeros((n, n)), np.zeros(n)
+            A[:3, :3], b[:3] = mb * np.eye(3), F + mb * g
+            A[3:6, 3:6], b[3:6] = Jw, tau - np.cross(w_, Jw @ w_)
+            for c, j in enumerate(on):
+                r = R_ @ (mnt[j] - cb)
+                d = lp[j] - (y[0:3] + r)
+                L = np.linalg.norm(d)
+                u, vr = d / L, lv[j] - V - np.cross(w_, r)
+                s = 6 + 4 * c
+                A[:3, s + 3], A[3:6, s + 3] = -u, -np.cross(r, u)
+                A[s:s + 3, s:s + 3], A[s:s + 3, s + 3], b[s:s + 3] = mp[j] * np.eye(3), u, mp[j] * (g - P["cpl"][i] * lv[j])
+                A[s + 3, s:s + 3], A[s + 3, :3], A[s + 3, 3:6] = u, -u, u @ sk(r)
+                b[s + 3] = u @ np.cross(w_, np.cross(w_, r)) - (vr @ vr - (u @ vr) ** 2) / L
+            z = np.linalg.solve(A, b)
+            la = np.tile(g, (4, 1)).astype(float)
+            for c, j in enumerate(on):
+                la[j] = z[6 + 4 * c:9 + 4 * c]
+            qx, qy, qz, qw = q_
+            wx, wy, wz = w_
+            dq = 0.5 * np.array([wx * qw + wy * qz - wz * qy, wy * qw + wz * qx - wx * qz, wz * qw + wx * qy - wy * qx, -wx * qx - wy * qy - wz * qz])
+            return np.concatenate([V, z[:3], dq, z[3:6], lv.ravel(), la.ravel()])
+
+        y = solve_ivp(f, (0, dt), y, method="DOP853", rtol=1e-8, atol=1e-10).y[:, -1]
+        y[6:10] /= np.linalg.norm(y[6:10])
+        x = xc + (x0 - xc) * np.exp(-dt / P["tau"][i])
+        R = Rot.from_quat(y[6:10]).as_matrix()
+        out.append(np.concatenate([y[0:3] - R @ cb, R.T @ y[10:13], R[:, 2], y[13:25]]))
+    return np.array(out), on
+
+
+def _calm(n, plant):
+    """不会把子机越带越晃的控制器（按刚性挂载调的普通 ADRC 会，晃过头链子就松了，独立复算假定链子始终绷紧）。"""
+    m, s = METHODS["ADRC+FUSE+ID"], ReleaseSim(n, plant)
+    s.set_gains(load_gains("U")["ADRC+FUSE+ID@60"])
+    s.set_controller(m["ctype"], m["ff"])
+    return s
+
+
+def test_chain_physics_matches_independent_ode():
+    """四个子机带着最多 12° 的初始摆角晃，中途掉两个，两边各飞 1.5 s。
+    误差全部来自步长：步长减半误差就减半，所以这里用 0.31 ms 的细步长来核对方程（平时用 1.25 ms，角速度差 0.003 rad/s，位置差 0.4 mm）。"""
+    plant, dist = scenario("B", (0.03, 0.03), rope=True, buf_hi=0.0, sw0=0.2, mass_lo=0.1, wind_hi=1.0, t1_lo=0.6, t1_hi=0.7, ti_lo=0.4, ti_hi=0.5)
+    s = _calm(3, replace(plant, nsub=16))
+    s.reset(3, dist, sid=np.arange(3))
+    P0, S0, rec, K = s.P.numpy(), s.S.numpy().copy(), [], 300
+    log = wp.zeros((3, K, len(sim.LOG_COLS)), dtype=float, device=s.device)
+    for k in range(K):
+        s.step(1, log, k)
+        rec.append(s.S.numpy()["lp"].copy())
+    P = {k: np.array(P0[k], dtype=float) for k in P0.dtype.names}
+    L, rec, c = log.numpy().astype(float), np.array(rec), {n: j for j, n in enumerate(sim.LOG_COLS)}
+    for i in range(3):
+        r, on = _chain_replay(P, S0, L[i, :, c["u0"]:c["u0"] + 4], i, K, 0.005)
+        assert np.abs(r[:, 0:3] - L[i, :, 0:3]).max() < 1e-3                      # 母机位置 m
+        assert np.abs(r[:, 3:6] - L[i, :, 6:9]).max() < 1e-2                      # 角速度 rad/s（峰值 1.4）
+        assert np.abs(r[:, 9:].reshape(K, 4, 3)[:, on] - rec[:, i][:, on]).max() < 1e-3      # 还挂着的子机位置 m
+
+
+def test_chain_only_pulls_and_never_stretches():
+    """从地面起飞：链子先松后绷，全程不被拉长；子机没离地前，母机感觉不到它的重量。"""
+    plant, dist = scenario("C", (0.06, 0.06), t1_lo=60.0, t1_hi=60.0)
+    s = _calm(256, plant)
+    s.reset(5, dist, sid=np.arange(256))
+    P, R = s.P.numpy(), np.array(plant.mounts)
+    slack, over = np.zeros((256, 4), bool), 0.0
+    for k in range(700):
+        s.step(1)
+        S = s.S.numpy()
+        q = S["q"]
+        for j in range(4):
+            r = np.broadcast_to(R[j] + P[f"dr{j}"], (256, 3))
+            t = 2 * np.cross(q[:, :3], r)
+            d = np.linalg.norm(S["lp"][:, j] - S["p"] - (r + q[:, 3:4] * t + np.cross(q[:, :3], t)), axis=1) - P["lc"][:, j]
+            over = max(over, d.max())
+            slack[:, j] |= d < -1e-3
+    assert over < 2e-3 and slack.mean() > 0.9
+    assert (S["lp"][:, :, 2] > P["flz"] + 0.5).all()                              # 最后都被提起来了
+
+
+def test_short_chain_result_does_not_depend_on_step():
+    """短链晃得快，积分方法稍有偏差就会凭空加能量（曾经让 3 cm 的链子坠毁 23%）。步长缩到 1/4，摆角应当不变。"""
+    out = []
+    for nsub in (4, 16):
+        plant, dist = scenario("B", (0.03, 0.03), rope=True, buf_hi=0.0, sw0=0.2, lc_lo=0.03, lc_hi=0.03, cpl_lo=0.1, cpl_hi=0.1, t1_lo=60.0, t1_hi=60.0)
+        s = _calm(256, replace(plant, nsub=nsub))
+        s.reset(9, dist, sid=np.arange(256))
+        s.run(6.0)
+        S, P = s.S.numpy(), s.P.numpy()
+        assert S["alive"].all()
+        v = np.linalg.norm(S["lv"] - S["v"][:, None], axis=2)[P["mp"] > 0.05]
+        out.append(np.sqrt((v ** 2).mean()))
+    assert abs(out[0] / out[1] - 1) < 0.15, out
+
+
+@pytest.mark.skipif(not os.path.isfile(os.path.join(os.path.dirname(nneso.__file__), "weights", "pleso_C_led.pt")), reason="无权重")
+def test_chain_network_flies_and_rigid_adrc_shakes_itself():
+    """软链场景：按软链训练的网络从起飞到投完不坠毁、认得出掉落；按刚性挂载调的 ADRC 会把子机越带越晃，倾角大几倍。"""
+    plant, dist = scenario("C", (0.06, 0.06))
+    net, ex = nneso.load(os.path.join(os.path.dirname(nneso.__file__), "weights", "pleso_C_led.pt"))
+    rig = nneso.rig_for(net, ex, 256, plant, dist)
+    ev = nneso.rollout(net, rig, dist, seed=11)
+    P, X = rig.sim.P.numpy(), rig.sim.X.numpy()
+    d = (X["trg"] - P["rel"]) * plant.dt
+    assert not ev["crashed"].any() and ev["peak_tilt"].mean() < 1.4
+    assert ((X["trg"] > 0) & (d > -0.03) & (d < 0.2))[P["mp"] > 0.15].mean() > 0.85
+    bad = fly("ADRC", load_gains("U")["ADRC"], 256, dist, plant, 11).events()
+    assert bad["peak_tilt"].mean() > 3 * ev["peak_tilt"].mean()
+
+
+@pytest.mark.parametrize("name", ["ADRC+FUSE+ID@60", "ADRC+FUSE+LED@60"])
+def test_isaac_control_step_equals_own_sim(name):
+    """交叉验证的前提：同一个状态，Isaac 那条控制路径算出来的电机指令必须和自带仿真逐位相同（漏掉账本换惯量那一步就过不了）。"""
+    from payload_release.isaac import k_control
+    n = 128
+    plant, dist = scenario("C", (0.06, 0.06))
+    s = _takeoff_with(n, name, plant, dist, 9.0)                # 飞到有几架正要投、有几架已经投过
+    keep = [wp.clone(a) for a in (s.S, s.X, s.M)]
+    z = lambda t: wp.zeros(n, dtype=t, device=s.device)
+    app, X1 = z(wp.vec4), keep[1]
+    wp.launch(k_control, dim=n, device=s.device,
+              inputs=[s.P, *keep, s.G, s.ctype, s.ffsrc, s.ffa, s.ffw, s.esa, s.esw, s.cfg, app, z(wp.vec4), z(wp.vec4), z(wp.vec3), z(wp.vec3),
+                      z(float), z(float), z(wp.vec3), z(wp.mat33)])
+    s.step(1)
+    assert np.array_equal(keep[0].numpy()["cmd"], s.S.numpy()["cmd"])
+    assert np.array_equal(X1.numpy()["lJ"], s.X.numpy()["lJ"])
+    assert (s.X.numpy()["lJ"][:, 0] > 0).any() == ("LED" in name)
+
+
+def _takeoff_with(n, name, plant, dist, seconds):
+    s, m = ReleaseSim(n, plant), METHODS[name.split("@")[0]]
+    s.set_controller(m["ctype"], m.get("ff", FF_EXT))
+    s.set_gains({k: load_gains("C")[name].get(k, v) for k, v in DEFAULT.items()})
+    s.reset(7, dist, sid=np.arange(n))
+    s.run(seconds)
+    return s

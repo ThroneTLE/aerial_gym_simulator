@@ -474,7 +474,7 @@ def fig_takeoff(d, out):
     ax[3].set_xlabel("时间 / s（竖线 = 载荷真正掉落的时刻）")
     fig.subplots_adjust(left=0.05, right=0.985, bottom=0.085, top=0.875)
     head(fig, "起飞后先粗称，每掉一个就分得更准；掉落时惯量当拍换掉", "同一架飞机的全过程；机身质量、惯量、推力系数、电机滞后和四个载荷的重量，控制器事先都不知道", 0.875)
-    foot(fig, "仿真。从 256 架里挑倾角最接近中位数的一架，不是挑最好的。重量和惯量的真值都按这架飞机的推力系数折算：推力偏大和重量偏小在飞行中分不开，控制也只需要两者之比。")
+    foot(fig, "仿真。在 256 架里，从四个重量拉得开的飞机中，挑倾角最接近中位数的一架，不是挑最好的。重量和惯量的真值都按这架飞机的推力系数折算：推力偏大和重量偏小在飞行中分不开，控制也只需要两者之比。")
     fig.savefig(os.path.join(out, "fig10_起飞适应投放.png"))
     plt.close(fig)
 
@@ -497,10 +497,163 @@ def fig_takeoff_bars(d, out):
     plt.close(fig)
 
 
+def _hang(L, z):
+    """软链回放：每一帧挂点的世界坐标、四条链的摆角。"""
+    p, q, lp = L[:, 7:10], L[:, 10:14], L[:, 14:26].reshape(-1, 4, 3)
+    r = np.broadcast_to(z["mounts"], lp.shape)
+    t = 2 * np.cross(q[:, None, :3], r)
+    m = p[:, None] + r + q[:, None, 3:4] * t + np.cross(q[:, None, :3], t)
+    d = lp - m
+    return p, q, m, lp, np.degrees(np.arccos(np.clip(-d[..., 2] / np.linalg.norm(d, axis=2), -1, 1)))
+
+
+def _side(ax, k, p, q, m, lp, hang, lc, drop=None):
+    """侧视图：母机、四条链、四个子无人机。松着的链画成弯的。"""
+    R = lambda v: v + 2 * np.cross(q[k, :3], np.cross(q[k, :3], v) + q[k, 3] * v)
+    for s in ((0.159, 0.159, 0), (0.159, -0.159, 0)):
+        a, b = p[k] + R(np.array(s)), p[k] - R(np.array(s))
+        ax.plot([a[0], b[0]], [a[2], b[2]], color=INK, lw=3, solid_capstyle="round")
+        for e in (a, b):
+            n = R(np.array([0.09, 0, 0]))
+            c = e + R(np.array([0, 0, 0.03]))
+            ax.plot([c[0] - n[0], c[0] + n[0]], [c[2] - n[2], c[2] + n[2]], color=SUB, lw=2)
+    for j in range(4):
+        c0 = p[k] + R(np.array([m[0, j, 0] - p[0, 0], m[0, j, 1] - p[0, 1], 0]))
+        ax.plot([c0[0], m[k, j, 0]], [c0[2], m[k, j, 2]], color=QUIET, lw=1.6)
+        if hang[k, j]:
+            a, b = m[k, j], lp[k, j]
+            sag = np.sqrt(max(lc[j] ** 2 - ((a - b) ** 2).sum(), 0.0)) * 0.6
+            u = np.linspace(0, 1, 15)
+            ax.plot(a[0] + (b[0] - a[0]) * u + sag * np.sin(np.pi * u), a[2] + (b[2] - a[2]) * u, color=MOUNT[j], lw=1.4, ls=(0, (2, 1)))
+        pos = lp[k, j] if hang[k, j] else None if drop is None else drop[k, j]
+        if pos is not None:
+            ax.plot([pos[0] - 0.05, pos[0] + 0.05], [pos[2], pos[2]], color=MOUNT[j], lw=5, solid_capstyle="round", alpha=1 if hang[k, j] else 0.35)
+    ax.axhline(lp[0, :, 2].min() - 0.02, color="#c9c5bd", lw=1.2)
+    ax.set_aspect("equal")
+
+
+def _fall(lp, hang, dt, floor):
+    """掉落以后的子机只为画图：从脱钩时的位置和速度自由落体。"""
+    o = lp.copy()
+    for j in range(4):
+        i = int(np.argmin(hang[:, j])) if not hang[:, j].all() else len(lp)
+        if i < len(lp) and i > 1:
+            v = (lp[i - 1, j] - lp[i - 2, j]) / dt
+            t = (np.arange(i, len(lp)) - i + 1)[:, None] * dt
+            o[i:, j] = lp[i - 1, j] + v * t - np.array([0, 0, 4.905]) * t ** 2
+            o[i:, j, 2] = np.maximum(o[i:, j, 2], floor[j])
+    return o
+
+
+def fig_chain(d, out):
+    """软链挂子无人机：分镜 + 摆角 + 倾角。"""
+    z = np.load(os.path.join(d, "C", "timeline.npz"))
+    L, dt, rel, up = z["logs"], float(z["dt"]), z["rel"], float(z["climb"])
+    t = (np.arange(L.shape[1]) + 1) * dt
+    hang = t[:, None] < rel[None]
+    p, q, m, lp, sw = _hang(L[0], z)
+    fall = _fall(lp, hang, dt, z["flz"])
+    taut = np.linalg.norm(lp - m, axis=2) > z["lc"] - 0.001
+    k1 = int(np.argmax(taut.all(1)))
+    first = np.sort(rel)
+    shots = [(0, "地上，链子松着"), (k1, "刚绷紧"), (int(0.55 * up / dt), "爬升"), (int((first[0] - 0.1) / dt), "悬停，边飞边晃"),
+             (int((first[0] + 0.12) / dt), "掉第 1 个"), (int((first[2] + 0.12) / dt), "掉第 3 个")]
+    fig = plt.figure(figsize=(14, 9.4))
+    g = fig.add_gridspec(3, 6, height_ratios=(1.1, 1.05, 1.05), hspace=0.42, wspace=0.05)
+    for i, (k, s) in enumerate(shots):
+        a = fig.add_subplot(g[0, i])
+        _side(a, k, p, q, m, lp, hang, z["lc"], fall)
+        a.set_xlim(-0.36, 0.36)
+        a.set_ylim(p[k, 2] - 0.42, p[k, 2] + 0.08)                          # 镜头跟着母机走
+        a.set_xticks([])
+        a.set_yticks([])
+        for e in a.spines.values():
+            e.set_visible(False)
+        a.set_title(f"{t[k]:.1f} s  {s}", fontsize=11.5, loc="left", color=INK)
+    a = fig.add_subplot(g[1, :])
+    for j in range(4):
+        on = hang[:, j]
+        a.plot(t[on], sw[on, j], color=MOUNT[j], lw=1.3, label=f"挂点 {j + 1}：{z['mp'][j] * 1000:.0f} g，链长 {z['lc'][j] * 100:.0f} cm")
+    a.legend(frameon=False, fontsize=10.5, ncol=4, loc="upper right")
+    a.set_ylim(0, 1.35 * max(sw[(t > 0.5) & hang[:, j], j].max() for j in range(4)))
+    b = fig.add_subplot(g[2, :], sharex=a)
+    for k, col, lab in ((1, COL["ADRC"], "ADRC，按刚性挂载调的参数"), (0, COL["PL-ESO"], "预告网络 + 载荷账本，按软链训练")):
+        b.plot(t, L[k][:, 1], color=col, lw=1.6, label=lab)
+    b.legend(frameon=False, fontsize=11, loc="upper left", ncol=2)
+    b.set_ylim(0, 1.25 * L[:, :, 1].max())
+    for e, s in ((a, "四个子无人机的摆角 / °"), (b, "母机倾角 / °")):
+        e.set_title(s, loc="left", fontsize=11.5, color=INK)
+        e.tick_params(length=0)
+        for x in rel:
+            e.axvline(x, color="#d9b8b0", lw=1)
+    b.set_xlim(0, t[-1])
+    b.set_xlabel("时间 / s（竖线 = 子无人机脱钩的时刻）")
+    fig.subplots_adjust(left=0.045, right=0.985, bottom=0.085, top=0.86)
+    head(fig, "子无人机用软链挂着：会松、会绷、会晃，掉一个母机抖一下", "同一架飞机从地面起飞到投完；重量、链长、电机滞后控制器事先都不知道，也收不到投放指令", 0.86)
+    foot(fig, "仿真。在 256 架里，从四个重量拉得开、链子都长于 13 cm 的飞机中，挑倾角最接近中位数的一架。链长 5–20 cm 是假设的，没有实测；脱钩后的子机按自由落体画，只作示意。分镜的镜头跟着母机走。")
+    fig.savefig(os.path.join(out, "fig12_软链子无人机.png"))
+    plt.close(fig)
+
+
+def movie_chain(d, out, fps=25):
+    """软链全过程动画（侧视，实际速度）。"""
+    from matplotlib.animation import FuncAnimation, PillowWriter
+    z = np.load(os.path.join(d, "C", "timeline.npz"))
+    L, dt, rel = z["logs"], float(z["dt"]), z["rel"]
+    t = (np.arange(L.shape[1]) + 1) * dt
+    hang = t[:, None] < rel[None]
+    p, q, m, lp, sw = _hang(L[0], z)
+    fall = _fall(lp, hang, dt, z["flz"])
+    fig, (a, b) = plt.subplots(1, 2, figsize=(9.6, 5.4), gridspec_kw=dict(width_ratios=(1, 1.25)))
+    sw = np.where(hang, sw, np.nan)
+
+    def draw(f):
+        k = min(int(f / fps / dt), len(t) - 1)
+        a.clear()
+        _side(a, k, p, q, m, lp, hang, z["lc"], fall)
+        a.set_xlim(-0.55, 0.55)
+        a.set_ylim(-1.38, 0.16)
+        a.axis("off")
+        a.set_title(f"{t[k]:.1f} s   " + ("起飞" if t[k] < float(z["climb"]) else "边飞边称重" if t[k] < rel.min() else f"已投 {int((~hang[k]).sum())} 个"), loc="left", fontsize=13, color=INK)
+        b.clear()
+        for j in range(4):
+            b.plot(t[:k + 1], sw[:k + 1, j], color=MOUNT[j], lw=1.2)
+        b.set_xlim(0, t[-1])
+        b.set_ylim(0, np.nanmax(sw[t > 0.5]) * 1.1)
+        b.set_title("四个子无人机的摆角 / °", loc="left", fontsize=11.5, color=INK)
+        b.set_xlabel("时间 / s")
+        b.tick_params(length=0)
+    fig.subplots_adjust(left=0.02, right=0.98, bottom=0.12, top=0.9, wspace=0.1)
+    FuncAnimation(fig, draw, frames=int(t[-1] * fps), interval=1000 / fps).save(os.path.join(out, "软链子无人机.gif"), writer=PillowWriter(fps=fps), dpi=80)
+    plt.close(fig)
+
+
+def fig_chain_bars(d, out):
+    """软链场景：刚性调好的直接飞 / 按软链重调重训，四种掉法里最难和最平常的两种。"""
+    A, B = rows(os.path.join(d, "C", "from_U.csv")), rows(os.path.join(d, "C", "summary.csv"))
+    names = list(dict.fromkeys(r["方法"] for r in B))
+    get = lambda z, n, c, h, k: next(r[k] for r in z if (r["方法"], r["指令"], r["掉法"]) == (n, c, h))
+    fig, ax = plt.subplots(1, 4, figsize=(15, 0.5 * len(names) + 2.6), sharey=True)
+    for i, (z, w) in enumerate(((A, "参数按刚性挂载调"), (B, "参数按软链重调"))):
+        for k, (key, fmt, lab, cap) in enumerate((("倾角", "{:.2f}°", "掉落后倾角峰值", 5.0), ("坠毁", "{:.2f}%", "坠毁率", 3.6))):
+            a = ax[i * 2 + k]
+            v = [np.mean([get(z, n, c, h, key) for c in ("有", "没有") for h in ("单个", "两个同时")]) for n in names]
+            col = [COL["PL-ESO"] if n == names[-1] else COL["ADRC"] if n.startswith("ADRC") else COL["ADRC+FUSE+ID"] if "账本" in n and "不带" not in n else QUIET for n in names]
+            hbar(a, names, v, col, fmt, cap)
+            a.set_title(f"{w}\n{lab}", loc="left", fontsize=12, color=INK)
+            a.set_xticklabels([])
+    fig.subplots_adjust(left=0.155, right=0.985, bottom=0.10, wspace=0.08)
+    head(fig, "子机改用软链挂以后，参数要按软链重调；两版网络最稳，带不带账本打平", "有 / 没有投放指令、单个 / 两个同时掉，四种情况取平均；同一批没见过的飞机从地面起飞", 1 - 1.6 / fig.get_figheight())
+    foot(fig, "仿真。链长 5–20 cm、桨下气流强度是假设的。")
+    fig.savefig(os.path.join(out, "fig13_软链重调前后.png"))
+    plt.close(fig)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="runs/release_benchmark")
     ap.add_argument("--out", default="payload_release/figures")
+    ap.add_argument("--movie", help="另存软链全过程动画（GIF，约 1 分钟）到这个目录")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     style()
@@ -530,6 +683,12 @@ def main():
         fig_takeoff(a.data, a.out)
     if has("U", "summary.csv"):
         fig_takeoff_bars(a.data, a.out)
+    if has("C", "timeline.npz"):
+        fig_chain(a.data, a.out)
+    if has("C", "summary.csv") and has("C", "from_U.csv"):
+        fig_chain_bars(a.data, a.out)
+    if a.movie:
+        movie_chain(a.data, a.movie)
     print("图已写到", a.out)
 
 

@@ -9,10 +9,28 @@
 标称参数和预警信号，看不到真实质量，也看不到真实释放时刻。
 """
 
+import hashlib
+
 import warp as wp
 
+
 wp.init()
-wp.set_module_options({"enable_backward": False})   # 不需要可微，编译快一倍
+
+# Warp 1.0 的编译缓存有两个毛病：指纹里混进了结构体的内存地址（每次启动都变，于是每次都从头编译两分多钟），
+# 却没有算普通常数的值（改了门限还会用旧程序）。这里改成：结构体按名字算，另外把源码文件的内容算进指纹。
+wp.codegen.Struct.__repr__ = lambda s: f"Struct({s.key})"
+
+
+def options(*files):
+    """各模块统一的编译选项：不需要可微（编译快一倍）+ 源码指纹。用法：wp.set_module_options(options(__file__))"""
+    h = hashlib.md5()
+    for f in (__file__,) + files:
+        with open(f, "rb") as r:
+            h.update(r.read())
+    return {"enable_backward": False, "src": h.hexdigest()}
+
+
+wp.set_module_options(options())
 
 # ---- 控制器类型 -------------------------------------------------------------------
 PD, PID, ADRC, INDI, L1 = 0, 1, 2, 3, 4
@@ -75,6 +93,11 @@ LOG_COLS = ["px", "py", "pz", "zbx", "zby", "tilt", "wx", "wy", "wz", "T", "tx",
             "hax", "hay", "haz", "hwx", "hwy", "hwz"]              # 控制器的估计
 
 
+vec15 = wp.types.vector(length=15, dtype=float)
+mat15 = wp.types.matrix(shape=(15, 15), dtype=float)
+mat43 = wp.types.matrix(shape=(4, 3), dtype=float)
+
+
 @wp.struct
 class Cfg:
     dt: float
@@ -108,6 +131,7 @@ class Cfg:
     td_nom: float      # 标称释放机械延迟（步），控制器已知
     mu_mean: float     # 载荷质量先验（辨识用，控制器已知的分布）
     mu_std: float
+    rope: int          # 1 = 控制器知道载荷是软链挂的（算惯量时不计入竖直力臂那一项）
     imu_label: int     # 1 = 学习标签用带噪 IMU 计算（真机日志能拿到的量），0 = 用真值
 
 
@@ -155,6 +179,10 @@ class EnvParam:
     tatt: float        # 挂上过程的时长（步）
     tkh: float         # 起飞高度 m（0 = 直接从悬停开始）
     tkT: float         # 爬升时长 s
+    lc: wp.vec4          # 软链长度 m（挂点到子机重心）；0 = 刚性固定
+    flz: wp.vec4         # 起飞前子机躺着的地面高度 m
+    cpl: float         # 子机摆动的空气阻尼 1/s
+    buf: float         # 桨下气流乱推子机的强度（重力加速度的倍数）
     mrel: float        # 1 = 指标统一从真正释放那一刻算起（比较有 / 没有指令时用）
     sid: int           # 场景号：同场景号 = 同噪声序列，便于成对比较
 
@@ -171,12 +199,10 @@ class EnvState:
     cmd2: wp.vec4
     ep: wp.vec3        # 位置 / 速度估计误差（有色噪声）
     ev: wp.vec3
+    lp: mat43          # 软链挂着的四个子机的位置、速度（世界系；刚性固定时不用）
+    lv: mat43
     k: int
     alive: int
-
-
-vec15 = wp.types.vector(length=15, dtype=float)
-mat15 = wp.types.matrix(shape=(15, 15), dtype=float)
 
 
 @wp.struct
@@ -403,6 +429,18 @@ def hang1(k: float, att: float, ta: float) -> float:
 def load_frac(pr: EnvParam, k: float) -> wp.vec4:
     return wp.vec4(frac1(k, pr.rel[0], pr.tsep) * hang1(k, pr.att[0], pr.tatt), frac1(k, pr.rel[1], pr.tsep) * hang1(k, pr.att[1], pr.tatt),
                    frac1(k, pr.rel[2], pr.tsep) * hang1(k, pr.att[2], pr.tatt), frac1(k, pr.rel[3], pr.tsep) * hang1(k, pr.att[3], pr.tatt))
+
+
+@wp.func
+def mount_err(pr: EnvParam, j: int) -> wp.vec3:
+    r = pr.dr0
+    if j == 1:
+        r = pr.dr1
+    if j == 2:
+        r = pr.dr2
+    if j == 3:
+        r = pr.dr3
+    return r
 
 
 @wp.func
@@ -845,6 +883,8 @@ def rigid_sum(m: wp.vec4, x: wp.vec4, y: wp.vec4, cfg: Cfg) -> Rigid:
     J = cfg.I0
     for j in range(4):
         r = wp.vec3(x[j], y[j], mount(cfg, j)[2])
+        if cfg.rope == 1:                                   # 软链只传竖直方向的拉力，母机转动时子机不会跟着水平甩
+            r = wp.vec3(x[j], y[j], 0.0)
         M = M + m[j]
         c = c + r * m[j]
         J = J + wp.vec3(r[1] * r[1] + r[2] * r[2], r[0] * r[0] + r[2] * r[2], r[0] * r[0] + r[1] * r[1]) * m[j]
@@ -1236,7 +1276,10 @@ def phase_payload(x0: Step, pr: EnvParam, cfg: Cfg) -> Step:
     m = x.m
     k = float(s.k)
     fr = load_frac(pr, k)
-    rb = true_rigid(pr, wp.cw_mul(pr.mp, fr), cfg)
+    mu = wp.cw_mul(pr.mp, fr)
+    if pr.lc[0] > 0.0:                                      # 软链挂的不算进母机刚体
+        mu = wp.vec4(0.0, 0.0, 0.0, 0.0)
+    rb = true_rigid(pr, mu, cfg)
     # 遮挡：挂点 0(+x) 挡电机 0/3，1(−y) 挡 0/1，2(−x) 挡 1/2，3(+y) 挡 2/3
     x.kT = wp.cw_mul(pr.kT, wp.vec4(1.0 - pr.blk * (fr[0] + fr[1]), 1.0 - pr.blk * (fr[1] + fr[2]),
                                     1.0 - pr.blk * (fr[2] + fr[3]), 1.0 - pr.blk * (fr[3] + fr[0])))
@@ -1262,8 +1305,123 @@ def phase_payload(x0: Step, pr: EnvParam, cfg: Cfg) -> Step:
 
 
 @wp.func
+def row(a: mat43, j: int) -> wp.vec3:
+    return wp.vec3(a[j, 0], a[j, 1], a[j, 2])
+
+
+@wp.func
+def set_row(a0: mat43, j: int, v: wp.vec3) -> mat43:
+    a = a0
+    a[j, 0] = v[0]
+    a[j, 1] = v[1]
+    a[j, 2] = v[2]
+    return a
+
+
+@wp.func
+def plant_rope(x0: Step, pr: EnvParam, cfg: Cfg) -> Step:
+    """子机用软链挂在挂点下：每个子机是独立的质点，链子只拉不推，也不传力矩。
+    每个子步先算不受链子约束的速度，再逐条求冲量（反复几遍），保证“挂点到子机的距离不超过链长”。
+    松弛、绷紧瞬间的猛拽、摆动、四条链互相牵连都从这一条约束里出来，不用另写规则。
+    拉力沿这一步中点的链子方向，约束的是这一步结束时的速度：两头对称，摆动的能量不增不减。
+    若图省事都用起点方向，每步都会给摆动加一点能量，链子越短加得越多，3 cm 的链子会凭空晃到坠毁。"""
+    x = x0
+    s = x.s
+    rb = x.rb                                               # 只有母机自己
+    grav = wp.vec3(0.0, 0.0, 9.81)
+    h = cfg.dt / float(cfg.nsub)
+    bm = 1.0 - wp.exp(0.0 - h / pr.tau)
+    xc = sqrt4(x.act)
+    fs = wp.vec3(0.0, 0.0, 0.0)
+    acs = wp.vec3(0.0, 0.0, 0.0)
+    als = wp.vec3(0.0, 0.0, 0.0)
+    on = wp.vec4(0.0, 0.0, 0.0, 0.0)
+    for j in range(4):
+        if float(s.k) < pr.rel[j]:
+            on = set4(on, j, 1.0)
+    nit = int(12)                                           # 写成变量，编译器才不会把循环整个展开（展开后冷编译要多等两分钟）
+    push = mat43()                                          # 桨下气流对子机的乱推：每 0.1 s 换一次
+    if pr.buf > 0.0:
+        rn = wp.rand_init(s.k / 20 + 104729, pr.sid)
+        for j in range(4):
+            push = set_row(push, j, wp.vec3(wp.randn(rn), wp.randn(rn), 0.0) * (pr.buf * 9.81))
+    for n in range(cfg.nsub):
+        xo = s.x
+        s.x = s.x + (xc - s.x) * bm
+        xa = (xo + s.x) * 0.5
+        W = wrench_of(wp.cw_mul(x.kT, wp.cw_mul(xa, xa)), cfg)
+        Fb = wp.vec3(0.0, 0.0, W[0]) + wp.quat_rotate_inv(s.q, pr.wind - s.v * pr.cd)
+        tv = wp.cross(wp.quat_rotate_inv(s.q, s.v), wp.vec3(0.0, 0.0, 1.0)) * pr.km
+        al = rb.Ii * (wp.vec3(W[1], W[2], W[3]) + tv - wp.cross(rb.rc, Fb) - wp.cross(s.w, rb.I * s.w))
+        fb = Fb / rb.m - wp.cross(al, rb.rc) - wp.cross(s.w, wp.cross(s.w, rb.rc))
+        a = wp.quat_rotate(s.q, fb) - grav
+        if pr.tkh > 0.0 and s.p[2] <= 0.0 - pr.tkh and a[2] < 0.0:      # 母机还压在地上
+            a = wp.vec3(0.0, 0.0, 0.0)
+            al = wp.vec3(0.0, 0.0, 0.0)
+            s.v = wp.vec3(0.0, 0.0, 0.0)
+            s.w = wp.vec3(0.0, 0.0, 0.0)
+        v1 = s.v + a * h
+        w1 = s.w + al * h
+        lv = s.lv
+        dn = mat43()                                        # 出力方向：这一步中点的链子方向（挂点指向子机，世界系）
+        de = mat43()                                        # 约束方向：这一步结束时的链子方向
+        bd = wp.vec4(0.0, 0.0, 0.0, 0.0)                    # 允许的分离速度
+        kk = wp.vec4(1.0, 1.0, 1.0, 1.0)
+        lam = wp.vec4(0.0, 0.0, 0.0, 0.0)
+        for j in range(4):
+            if on[j] > 0.5:
+                r = mount(cfg, j) + mount_err(pr, j)
+                d = row(s.lp, j) - s.p - wp.quat_rotate(s.q, r)
+                L = wp.length(d)
+                ue = wp.normalize(d + (row(s.lv, j) - s.v - wp.quat_rotate(s.q, wp.cross(s.w, r))) * h)
+                um = wp.normalize(d / L + ue)
+                dn = set_row(dn, j, um)
+                de = set_row(de, j, ue)
+                kk = set4(kk, j, wp.dot(ue, um) * (1.0 / wp.max(pr.mp[j], 0.001) + 1.0 / rb.m)
+                          + wp.dot(wp.cross(r - rb.rc, wp.quat_rotate_inv(s.q, ue)), rb.Ii * wp.cross(r - rb.rc, wp.quat_rotate_inv(s.q, um))))
+                gap = (pr.lc[j] - L) / h
+                bd = set4(bd, j, wp.select(gap < 0.0, gap, 0.2 * gap))
+                vj = row(lv, j)
+                vj = vj + (row(push, j) - vj * pr.cpl - grav) * h
+                if s.lp[j, 2] <= pr.flz[j] and vj[2] < 0.0:              # 子机还躺在地上
+                    vj = wp.vec3(0.0, 0.0, 0.0)
+                lv = set_row(lv, j, vj)
+        for it in range(nit):
+            for j in range(4):
+                if on[j] > 0.5:
+                    r = mount(cfg, j) + mount_err(pr, j)
+                    u = row(dn, j)
+                    vm = v1 + wp.quat_rotate(s.q, wp.cross(w1, r))
+                    q = wp.max(lam[j] + (wp.dot(row(de, j), row(lv, j) - vm) - bd[j]) / kk[j], 0.0)
+                    g = u * (q - lam[j])                                 # 母机受到的冲量
+                    lam = set4(lam, j, q)
+                    dw = rb.Ii * wp.cross(r - rb.rc, wp.quat_rotate_inv(s.q, g))
+                    w1 = w1 + dw
+                    v1 = v1 + g / rb.m - wp.quat_rotate(s.q, wp.cross(dw, rb.rc))
+                    lv = set_row(lv, j, row(lv, j) - g / wp.max(pr.mp[j], 0.001))
+        ac = (v1 - s.v) / h
+        s.p = s.p + (s.v + v1) * (0.5 * h)
+        s.lp = s.lp + (s.lv + lv) * (0.5 * h)
+        s.q = quat_step(s.q, (s.w + w1) * 0.5, h)
+        fs = fs + wp.quat_rotate_inv(s.q, ac + grav)
+        acs = acs + ac
+        als = als + (w1 - s.w) / h
+        s.v = v1
+        s.w = w1
+        s.lv = lv
+    c = 1.0 / float(cfg.nsub)
+    x.fimu = fs * c
+    x.acc = acs * c
+    x.alp = als * c
+    x.s = s
+    return x
+
+
+@wp.func
 def phase_plant(x0: Step, pr: EnvParam, cfg: Cfg) -> Step:
     """电机一阶滞后 + 精确刚体动力学（见文件头公式），nsub 个子步。"""
+    if pr.lc[0] > 0.0:
+        return plant_rope(x0, pr, cfg)
     x = x0
     s = x.s
     rb = x.rb

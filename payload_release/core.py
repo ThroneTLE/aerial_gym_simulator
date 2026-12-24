@@ -11,7 +11,7 @@ from . import sim
 from .sim import (ADRC, FF_DET, FF_EXT, FF_FUSE, FF_ID, FF_ORACLE, GAINS, GI, INDI, L1, NG, PD, PID, Cfg, EnvParam, EnvState,
                   Est, Metric, RewW)
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options(sim.options(__file__))
 G9 = 9.81
 
 
@@ -49,6 +49,7 @@ class Plant:
     td_nom: float = 100.0              # 标称释放机械延迟 0.5 s（步）
     mu_mean: float = 0.15              # 载荷质量先验
     mu_std: float = 0.087
+    rope: int = 0                      # 1 = 控制器知道载荷是软链挂的
     imu_label: int = 0                 # 1 = 学习标签由带噪 IMU 算出（模拟只有真机日志）
 
     def cfg(self) -> Cfg:
@@ -108,6 +109,13 @@ class DistW:
     tkh: float
     tkT_lo: float
     tkT_hi: float
+    lc_lo: float
+    lc_hi: float
+    slk_hi: float
+    sw0: float
+    cpl_lo: float
+    cpl_hi: float
+    buf_hi: float
 
 
 @dataclass
@@ -154,6 +162,13 @@ class Dist:
     tkh: float = 0.0                   # 起飞高度 m（0 = 从悬停开始）、爬升时长 s
     tkT_lo: float = 2.0
     tkT_hi: float = 2.0
+    lc_lo: float = 0.0                 # 软链长度 m（挂点到子机重心）；上限 0 = 刚性固定
+    lc_hi: float = 0.0
+    slk_hi: float = 0.0                # 起飞前链子松弛量上限 m
+    sw0: float = 0.0                   # 初始摆角上限 rad
+    cpl_lo: float = 0.0                # 摆动的空气阻尼 1/s
+    cpl_hi: float = 0.0
+    buf_hi: float = 0.0                # 桨下气流乱推子机的强度上限（重力加速度的倍数）
     km_hi: float = 0.0                 # 平飞速度引起的力矩系数上限 N·m/(m/s)
 
     def w(self) -> DistW:
@@ -249,6 +264,14 @@ def sample_env(P: wp.array(dtype=EnvParam), S: wp.array(dtype=EnvState), X: wp.a
         p.tatt = 60.0
         p.tkh = d.tkh
         p.tkT = d.tkT_lo + wp.randf(r3) * (d.tkT_hi - d.tkT_lo)
+        r4 = wp.rand_init(seed + 5555, sid[i])                    # 软链（单独的随机流）
+        p.cpl = d.cpl_lo + wp.randf(r4) * (d.cpl_hi - d.cpl_lo)
+        p.buf = wp.randf(r4) * d.buf_hi
+        if d.lc_hi > 0.0:
+            lc0 = d.lc_lo * wp.pow(d.lc_hi / d.lc_lo, wp.randf(r4))      # 四条是同一种链子，只差 ±10%；短链晃得快、更难飞，所以按比例均匀抽
+            for rj in range(4):
+                p.lc = sim.set4(p.lc, rj, lc0 * (0.9 + 0.2 * wp.randf(r4)))
+                p.flz = sim.set4(p.flz, rj, -1.0e9)
         P[i] = p
         # 初值：悬停在目标点，电机处于空机悬停推力
         s = EnvState()
@@ -267,6 +290,19 @@ def sample_env(P: wp.array(dtype=EnvParam), S: wp.array(dtype=EnvState), X: wp.a
             s.v = rf.v
             s.w = rf.w
             s.q = sim.desired_quat(rf.a + wp.vec3(0.0, 0.0, 9.81), 1.0)
+        if d.lc_hi > 0.0:                                          # 子机的初始位置：起飞前躺在地上、链子松着；悬停起步则带一点初始摆角
+            for rj in range(4):
+                ln = p.lc[rj]
+                if p.tkh > 0.0:                                 # 还没起飞：子机躺在地上，链子松着
+                    ln = ln - wp.randf(r4) * d.slk_hi
+                an = wp.randf(r4) * 6.2831853
+                sw = wp.randf(r4) * d.sw0
+                c = s.p + wp.quat_rotate(s.q, sim.mount(cfg, rj) + sim.mount_err(p, rj)) + wp.vec3(wp.cos(an) * wp.sin(sw), wp.sin(an) * wp.sin(sw), 0.0 - wp.cos(sw)) * ln
+                s.lp = sim.set_row(s.lp, rj, c)
+                s.lv = sim.set_row(s.lv, rj, s.v)
+                if p.tkh > 0.0:
+                    p.flz = sim.set4(p.flz, rj, c[2])
+            P[i] = p
         S[i] = s
         e = Est()
         e.qm = s.q
@@ -289,15 +325,15 @@ def sample_env(P: wp.array(dtype=EnvParam), S: wp.array(dtype=EnvState), X: wp.a
         Q[0, 0] = 0.017
         Q[1, 1] = 1.5e-4
         Q[2, 2] = 1.5e-4
-        for jj in range(4):
-            r_ = sim.mount(cfg, jj)
+        for rj in range(4):
+            r_ = sim.mount(cfg, rj)
             z_ = wp.vec3(1.0, r_[1], 0.0 - r_[0])
             for a_ in range(3):
-                L[3 + 3 * jj + a_] = cfg.mu_mean * z_[a_]
+                L[3 + 3 * rj + a_] = cfg.mu_mean * z_[a_]
                 for b_ in range(3):
-                    Q[3 + 3 * jj + a_, 3 + 3 * jj + b_] = cfg.mu_std * cfg.mu_std * z_[a_] * z_[b_]
-            Q[4 + 3 * jj, 4 + 3 * jj] = Q[4 + 3 * jj, 4 + 3 * jj] + (cfg.mu_mean * cfg.mu_mean + cfg.mu_std * cfg.mu_std) * 3.0e-4
-            Q[5 + 3 * jj, 5 + 3 * jj] = Q[5 + 3 * jj, 5 + 3 * jj] + (cfg.mu_mean * cfg.mu_mean + cfg.mu_std * cfg.mu_std) * 3.0e-4
+                    Q[3 + 3 * rj + a_, 3 + 3 * rj + b_] = cfg.mu_std * cfg.mu_std * z_[a_] * z_[b_]
+            Q[4 + 3 * rj, 4 + 3 * rj] = Q[4 + 3 * rj, 4 + 3 * rj] + (cfg.mu_mean * cfg.mu_mean + cfg.mu_std * cfg.mu_std) * 3.0e-4
+            Q[5 + 3 * rj, 5 + 3 * rj] = Q[5 + 3 * rj, 5 + 3 * rj] + (cfg.mu_mean * cfg.mu_mean + cfg.mu_std * cfg.mu_std) * 3.0e-4
         e.Lx = L
         e.LP = Q
         e.lx = wp.vec4(cfg.r0[0], cfg.r1[0], cfg.r2[0], cfg.r3[0])
