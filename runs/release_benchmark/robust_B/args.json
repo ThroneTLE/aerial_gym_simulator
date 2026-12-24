@@ -1,0 +1,15 @@
+{
+ "scenario": "B",
+ "nsc": 1024,
+ "seed": 20261223,
+ "net": null,
+ "methods": [
+  "ADRC",
+  "INDI",
+  "ADRC+ID",
+  "INDI+ID",
+  "ADRC+FUSE+ID"
+ ],
+ "no_guard": false,
+ "out": "runs/release_benchmark/robust_B"
+}

@@ -1,0 +1,29 @@
+{
+ "nsc": 2048,
+ "seed": 20261222,
+ "jit": 0.06,
+ "weights": "/home/throne/workspaces/aerial_gym_ws/src/aerial_gym_simulator/payload_release/weights",
+ "methods": [
+  "ADRC+ID",
+  "INDI+ID",
+  "MPC+ID",
+  "MPC+ID+GP",
+  "MPC+FUSE+ID",
+  "MPC+FUSE+ID+GP",
+  "ADRC+FUSE+ID",
+  "ADRC+FUSE+ID+GP",
+  "PL-ESO",
+  "PL-ESO+GP"
+ ],
+ "cases": [
+  "标准",
+  "阻力加倍",
+  "航线更快",
+  "航线不重复",
+  "起飞就投",
+  "电机滞后 0.10 s"
+ ],
+ "curves": 256,
+ "gp_ablation": false,
+ "out": "runs/release_benchmark/T"
+}

@@ -1,0 +1,5 @@
+﻿method,crash_old,crash_new
+PL-ESO+GP,1.76,0.02
+ADRC+FUSE+ID+GP,0.59,0.0
+MPC+FUSE+ID+GP,4.13,0.05
+INDI+ID,0.46,0.0

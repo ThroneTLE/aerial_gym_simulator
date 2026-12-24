@@ -1,0 +1,16 @@
+{
+ "scenario": "A",
+ "nsc": 2048,
+ "seed": 20261222,
+ "net": null,
+ "jit": [
+  0.01,
+  0.03,
+  0.06,
+  0.1,
+  0.2
+ ],
+ "ideal": false,
+ "out": "runs/release_benchmark/A",
+ "response": 0.06
+}

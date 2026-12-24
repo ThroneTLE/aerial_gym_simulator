@@ -1,0 +1,9 @@
+{
+ "scenario": "B",
+ "nsc": 1024,
+ "seed": 20261223,
+ "net": null,
+ "methods": [],
+ "no_guard": true,
+ "out": "runs/release_benchmark/guard"
+}
